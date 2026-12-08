@@ -144,13 +144,21 @@ jobs:
             "Удаление: \`sudo rpm -e sharex\`." \
             "" \
             "В релизе также \`ShareX-$version-linux-x64.tar.gz\` — его использует локальный автообновлятор (без root, в ~/.local)." > notes.md
-          gh release create "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "ShareX $version (RPM, cross-platform $sha)" \
-            --notes-file notes.md \
-            --latest \
-            "ShareX-$version-linux-x64.rpm" "ShareX-$version-linux-x64.rpm.sha256" \
-            "ShareX-$version-linux-x64.tar.gz" "ShareX-$version-linux-x64.tar.gz.sha256"
+          files=("ShareX-$version-linux-x64.rpm" "ShareX-$version-linux-x64.rpm.sha256"
+                 "ShareX-$version-linux-x64.tar.gz" "ShareX-$version-linux-x64.tar.gz.sha256")
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Пересборка того же коммита: заменяем файлы в уже существующем релизе.
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "ShareX $version (RPM, cross-platform $sha)" --notes-file notes.md
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ShareX $version (RPM, cross-platform $sha)" \
+              --notes-file notes.md \
+              --latest \
+              "${files[@]}"
+          fi
 
       - name: Keep the package as a run artifact as well
         if: steps.guard.outputs.skip != 'true'
