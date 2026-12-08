@@ -114,7 +114,8 @@ jobs:
           Scripts/package-linux.sh "$RUNNER_TEMP/package/ShareX-$version-linux-x64.tar.gz" "$RUNNER_TEMP/package"
           cd "$RUNNER_TEMP/package"
           sha256sum "ShareX-$version-linux-x64.rpm" > "ShareX-$version-linux-x64.rpm.sha256"
-          ls -l "ShareX-$version-linux-x64.rpm"
+          sha256sum "ShareX-$version-linux-x64.tar.gz" > "ShareX-$version-linux-x64.tar.gz.sha256"
+          ls -l "ShareX-$version-linux-x64.rpm" "ShareX-$version-linux-x64.tar.gz"
 
       - name: Publish the release
         if: steps.guard.outputs.skip != 'true'
@@ -140,13 +141,16 @@ jobs:
             "sudo rpm -i --nosignature ShareX-$version-linux-x64.rpm" \
             '```' \
             "" \
-            "Удаление: \`sudo rpm -e sharex\`." > notes.md
+            "Удаление: \`sudo rpm -e sharex\`." \
+            "" \
+            "В релизе также \`ShareX-$version-linux-x64.tar.gz\` — его использует локальный автообновлятор (без root, в ~/.local)." > notes.md
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --title "ShareX $version (RPM, cross-platform $sha)" \
             --notes-file notes.md \
             --latest \
-            "ShareX-$version-linux-x64.rpm" "ShareX-$version-linux-x64.rpm.sha256"
+            "ShareX-$version-linux-x64.rpm" "ShareX-$version-linux-x64.rpm.sha256" \
+            "ShareX-$version-linux-x64.tar.gz" "ShareX-$version-linux-x64.tar.gz.sha256"
 
       - name: Keep the package as a run artifact as well
         if: steps.guard.outputs.skip != 'true'
@@ -156,4 +160,6 @@ jobs:
           path: |
             ${{ runner.temp }}/package/ShareX-*-linux-x64.rpm
             ${{ runner.temp }}/package/ShareX-*-linux-x64.rpm.sha256
+            ${{ runner.temp }}/package/ShareX-*-linux-x64.tar.gz
+            ${{ runner.temp }}/package/ShareX-*-linux-x64.tar.gz.sha256
           if-no-files-found: error
