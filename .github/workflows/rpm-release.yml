@@ -1,0 +1,159 @@
+name: RPM build from upstream cross-platform
+
+# Собирает .rpm из актуальной ветки ShareX/ShareX#cross-platform и публикует релизом.
+# Код берётся из upstream напрямую, поэтому форк остаётся чистым: здесь только workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Пересобрать, даже если этот коммит уже выпущен'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rpm-build
+  cancel-in-progress: false
+
+jobs:
+  rpm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read upstream cross-platform
+        id: upstream
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch cross-platform https://github.com/ShareX/ShareX.git "$RUNNER_TEMP/sharex"
+          cd "$RUNNER_TEMP/sharex"
+          sha="$(git rev-parse --short=12 HEAD)"
+          version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props | head -1)"
+          avalonia_ref="$(sed -n 's/^ *AVALONIA_FORK_REF: *\([0-9a-f]\{40\}\).*/\1/p' .github/workflows/platform.yml | head -1)"
+          avalonia_version="$(sed -n 's:.*<PackageVersion Include="Avalonia" Version="\([^"]*\)".*:\1:p' Directory.Packages.props | head -1)"
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "avalonia_ref=$avalonia_ref"
+            echo "avalonia_version=$avalonia_version"
+            echo "tag=rpm-$version-$sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream $version @ $sha; Avalonia $avalonia_version @ $avalonia_ref"
+
+      - name: Skip when this commit is already released
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "${{ steps.upstream.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.upstream.outputs.tag }} already exists — nothing to build."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone the Avalonia fork at the pinned commit
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git clone https://github.com/ShareX/Avalonia.git "$RUNNER_TEMP/Avalonia"
+          cd "$RUNNER_TEMP/Avalonia"
+          git checkout "${{ steps.upstream.outputs.avalonia_ref }}"
+          git submodule update --init --recursive
+
+      - name: Setup .NET
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            11.0.x
+            8.0.x
+
+      - name: Build the Avalonia packages
+        if: steps.guard.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/Avalonia
+        run: |
+          ./build.sh --target CreateNugetPackages --configuration Release --pack-desktop-only --skip-tests \
+            --force-nuget-version "${{ steps.upstream.outputs.avalonia_version }}"
+          ls "$RUNNER_TEMP/Avalonia/artifacts/nuget" | wc -l
+
+      - name: Fetch and verify the packaging tools
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/tools"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/nfpm.tar.gz" https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_Linux_x86_64.tar.gz
+          curl -fsSL -o "$tools/appimagetool.AppImage" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL -o "$tools/runtime" https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          cd "$tools"
+          check() { printf '%s  %s\n' "$1" "$2" | sha256sum -c -; }
+          check 6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750 nfpm.tar.gz
+          check ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 appimagetool.AppImage
+          check 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d runtime
+          tar -xzf nfpm.tar.gz nfpm
+          chmod +x nfpm appimagetool.AppImage runtime
+          # Runners may lack FUSE; run the tool from its extracted image instead.
+          printf '#!/bin/sh\nexec %s/appimagetool.AppImage --appimage-extract-and-run "$@"\n' "$tools" > "$tools/appimagetool"
+          chmod +x "$tools/appimagetool"
+
+      - name: Build ShareX and package the RPM
+        if: steps.guard.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/sharex
+        env:
+          NFPM: ${{ runner.temp }}/tools/nfpm
+          APPIMAGETOOL: ${{ runner.temp }}/tools/appimagetool
+          APPIMAGE_RUNTIME: ${{ runner.temp }}/tools/runtime
+        run: |
+          set -euo pipefail
+          version="${{ steps.upstream.outputs.version }}"
+          Scripts/install-linux.sh --package "$RUNNER_TEMP/package"
+          Scripts/package-linux.sh "$RUNNER_TEMP/package/ShareX-$version-linux-x64.tar.gz" "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          sha256sum "ShareX-$version-linux-x64.rpm" > "ShareX-$version-linux-x64.rpm.sha256"
+          ls -l "ShareX-$version-linux-x64.rpm"
+
+      - name: Publish the release
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.upstream.outputs.version }}"
+          sha="${{ steps.upstream.outputs.sha }}"
+          avref="${{ steps.upstream.outputs.avalonia_ref }}"
+          cd "$RUNNER_TEMP/package"
+          printf '%s\n' \
+            "ShareX **$version** из ветки \`cross-platform\`, формат RPM." \
+            "" \
+            "- ветка \`cross-platform\` @ \`$sha\`" \
+            "- форк Avalonia @ \`$avref\`" \
+            "- собрано: GitHub Actions (ubuntu-latest), .NET 11" \
+            "" \
+            "Установка на Fedora / Bazzite (пакет не подписан):" \
+            "" \
+            '```sh' \
+            "sudo rpm -i --nosignature ShareX-$version-linux-x64.rpm" \
+            '```' \
+            "" \
+            "Удаление: \`sudo rpm -e sharex\`." > notes.md
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ShareX $version (RPM, cross-platform $sha)" \
+            --notes-file notes.md \
+            --latest \
+            "ShareX-$version-linux-x64.rpm" "ShareX-$version-linux-x64.rpm.sha256"
+
+      - name: Keep the package as a run artifact as well
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShareX-${{ steps.upstream.outputs.version }}-linux-x64-rpm
+          path: |
+            ${{ runner.temp }}/package/ShareX-*-linux-x64.rpm
+            ${{ runner.temp }}/package/ShareX-*-linux-x64.rpm.sha256
+          if-no-files-found: error
