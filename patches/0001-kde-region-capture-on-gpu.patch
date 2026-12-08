@@ -47,3 +47,74 @@ index 0805bba..0e92275 100644
      private static bool Intersects(PixelRect a, DrawingRectangle b)
      {
          if (b.Width <= 0 || b.Height <= 0)
+diff --git a/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs b/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs
+index 68ff778..f06647a 100644
+--- a/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs
++++ b/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs
+@@ -30,6 +30,7 @@ You should have received a copy of the GNU General Public License
+ using ShareX.Platform;
+ using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
+ using SkiaSharp;
++using System;
+ using System.Collections.Generic;
+ using System.Drawing;
+ using System.Threading.Tasks;
+@@ -111,6 +112,11 @@ public static Bitmap ApplyRegionMask(Bitmap source, IReadOnlyList<SKPath> paths)
+         return result;
+     }
+ 
++    private static bool IsKdeDesktopSession() =>
++        OperatingSystem.IsLinux() &&
++        (Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? string.Empty)
++            .Contains("KDE", StringComparison.OrdinalIgnoreCase);
++
+     private static async Task<AvaloniaRegionCaptureResult?> CaptureAsync(RegionCaptureOptions? options)
+     {
+         options ??= new RegionCaptureOptions();
+@@ -120,11 +126,16 @@ public static Bitmap ApplyRegionMask(Bitmap source, IReadOnlyList<SKPath> paths)
+             CaptureCursor = false
+         };
+ 
+-        Rectangle screenBounds = options.ActiveMonitorMode
++        // KDE: without layer-shell the overlay is an ordinary window, and KWin does not reliably stretch it
++        // across several outputs, so a spanning capture lands in the wrong place. Capture the active monitor
++        // there instead: the window then covers exactly one output and stays fast.
++        bool singleMonitor = options.ActiveMonitorMode || IsKdeDesktopSession();
++
++        Rectangle screenBounds = singleMonitor
+             ? CaptureHelpers.GetActiveScreenBounds()
+             : CaptureHelpers.GetScreenBounds();
+ 
+-        SKBitmap? frozenScreenshot = options.ActiveMonitorMode
++        SKBitmap? frozenScreenshot = singleMonitor
+             ? await screenshot.CaptureActiveMonitorAsync()
+             : await screenshot.CaptureFullscreenAsync();
+ 
+diff --git a/ShareX/CaptureHelpers/CaptureRegion.cs b/ShareX/CaptureHelpers/CaptureRegion.cs
+index 4a5dee7..3ba6616 100644
+--- a/ShareX/CaptureHelpers/CaptureRegion.cs
++++ b/ShareX/CaptureHelpers/CaptureRegion.cs
+@@ -47,12 +47,22 @@ protected override async Task<TaskMetadata> ExecuteAsync(TaskSettings taskSettin
+             return await ExecuteRegionCaptureAvaloniaAsync(taskSettings);
+         }
+ 
++        private static bool IsKdeWaylandSession() =>
++            OperatingSystem.IsLinux() &&
++            (Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? string.Empty)
++                .Contains("KDE", StringComparison.OrdinalIgnoreCase);
++
+         protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSettings taskSettings)
+         {
+             Screenshot screenshot = TaskHelpers.GetScreenshot(taskSettings);
+             screenshot.CaptureCursor = false;
+ 
+-            bool activeMonitorMode = taskSettings.CaptureSettings.RegionCaptureOptions.ActiveMonitorMode;
++            // KDE on Wayland: the overlay is an ordinary window there (see the platform patch), and KWin does not
++            // reliably stretch it across outputs, so a spanning capture lands in the wrong place. Capture the
++            // active monitor instead: the window then covers exactly one output and stays fast.
++            bool activeMonitorMode = taskSettings.CaptureSettings.RegionCaptureOptions.ActiveMonitorMode ||
++                IsKdeWaylandSession();
++
+             Rectangle screenBounds = activeMonitorMode
+                 ? CaptureHelpers.GetActiveScreenBounds()
+                 : CaptureHelpers.GetScreenBounds();
