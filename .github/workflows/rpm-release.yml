@@ -55,6 +55,17 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Apply the local patches
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sharex"
+          # Патчи лежат в этом репозитории: каждый раз берём свежий upstream и накладываем свои правки.
+          for patch in 0001-kde-region-capture-on-gpu.patch; do
+            echo "applying $patch"
+            curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/rpm-ci/patches/$patch" | git apply --verbose -
+          done
+
       - name: Clone the Avalonia fork at the pinned commit
         if: steps.guard.outputs.skip != 'true'
         run: |

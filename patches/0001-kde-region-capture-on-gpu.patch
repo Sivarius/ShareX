@@ -1,0 +1,49 @@
+diff --git a/ShareX.Platform.Linux/LinuxWindowService.cs b/ShareX.Platform.Linux/LinuxWindowService.cs
+index 201718d..8e3409f 100644
+--- a/ShareX.Platform.Linux/LinuxWindowService.cs
++++ b/ShareX.Platform.Linux/LinuxWindowService.cs
+@@ -302,8 +302,12 @@ private FeatureSupport GetOverlaySupport()
+     public IScreenOverlay CreateOverlay(PlatformRectangle screenBounds) =>
+         OverlaySupport.IsSupported ? new X11ScreenOverlay(screenBounds) : throw new PlatformNotSupportedException(OverlaySupport.Reason);
+ 
++    // KDE: the layer-shell overlay would present each frame through a CPU copy, which makes region capture
++    // crawl on a multi-monitor desktop; a normal window placed by KWinWindowPlacement renders on the GPU.
+     public IPlatformOverlayWindow? TryCreateOverlayWindow(OverlayWindowOptions options) =>
+-        platform is { IsWayland: true } ? Wayland.WaylandLayerOverlayWindow.TryCreate(options) : null;
++        platform is { IsWayland: true, DesktopEnvironment: not DesktopEnvironment.Kde }
++            ? Wayland.WaylandLayerOverlayWindow.TryCreate(options)
++            : null;
+ 
+     public long GetActiveWindowHandle() => GetActiveWindow()?.Handle ?? 0;
+ 
+diff --git a/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs b/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs
+index 0805bba..0e92275 100644
+--- a/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs
++++ b/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs
+@@ -45,6 +45,15 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
+             return false;
+         }
+ 
++        // KDE: the layer-shell overlay hands frames over through a CPU copy (RenderTargetBitmap -> CopyPixels ->
++        // MemoryCopy per output). Across a multi-monitor desktop that costs more than the compositor keeps up
++        // with: region capture drops to 2-3 frames per second and clicks wait behind the copies. A normal Avalonia
++        // window is placed over the whole desktop by KWinWindowPlacement and rendered on the GPU instead.
++        if (IsKdeDesktop())
++        {
++            return false;
++        }
++
+         IReadOnlyList<Screen>? screens = window.Screens?.All;
+         string? targetOutputName = null;
+ 
+@@ -98,6 +107,10 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
+         return true;
+     }
+ 
++    private static bool IsKdeDesktop() =>
++        (Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? string.Empty)
++            .Contains("KDE", StringComparison.OrdinalIgnoreCase);
++
+     private static bool Intersects(PixelRect a, DrawingRectangle b)
+     {
+         if (b.Width <= 0 || b.Height <= 0)
