@@ -27,6 +27,30 @@ index fd86302..52e69fc 100644
  
      public bool SetCursorPosition(PlatformPoint position) => false;
  
+diff --git a/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs b/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
+index fdd8500..7be0184 100644
+--- a/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
++++ b/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
+@@ -154,6 +154,19 @@ public async Task<ScreenCaptureResult> CaptureAsync(ScreenCaptureRequest request
+             {
+                 PlatformSize pixelSize = new PlatformSize(pixels.Width, pixels.Height);
+                 (PlatformRectangle kwinArea, PlatformRectangle kwinCrop) = GetCrop(request, screens, pixelSize);
++                // Diagnostics for the region-follows-cursor patch; written aside because HelpersLib's logger is
++                // not referenced from this project.
++                try
++                {
++                    System.IO.File.AppendAllText("/tmp/sharex-capture-debug.log",
++                        $"{DateTimeOffset.Now:O} KWin pixels {pixels.Width}x{pixels.Height}, mode {request.Mode}, " +
++                        $"region {request.Region.X},{request.Region.Y} {request.Region.Width}x{request.Region.Height}, " +
++                        $"screens {screens.Count}, area {kwinArea.X},{kwinArea.Y} {kwinArea.Width}x{kwinArea.Height}, " +
++                        $"crop {kwinCrop.X},{kwinCrop.Y} {kwinCrop.Width}x{kwinCrop.Height}\n");
++                }
++                catch
++                {
++                }
+                 return kwinCrop.IsEmpty
+                     ? new ScreenCaptureResult(pixels, new PlatformRectangle(0, 0, pixels.Width, pixels.Height), "KWin")
+                     : new ScreenCaptureResult(pixels.Crop(kwinCrop), kwinArea, "KWin");
 diff --git a/ShareX.Platform.Linux/LinuxWindowService.cs b/ShareX.Platform.Linux/LinuxWindowService.cs
 index 201718d..8e3409f 100644
 --- a/ShareX.Platform.Linux/LinuxWindowService.cs
@@ -120,10 +144,18 @@ index 68ff778..f06647a 100644
              : await screenshot.CaptureFullscreenAsync();
  
 diff --git a/ShareX/CaptureHelpers/CaptureRegion.cs b/ShareX/CaptureHelpers/CaptureRegion.cs
-index 4a5dee7..3ba6616 100644
+index 4a5dee7..a1c83f4 100644
 --- a/ShareX/CaptureHelpers/CaptureRegion.cs
 +++ b/ShareX/CaptureHelpers/CaptureRegion.cs
-@@ -47,12 +47,22 @@ protected override async Task<TaskMetadata> ExecuteAsync(TaskSettings taskSettin
+@@ -30,6 +30,7 @@ You should have received a copy of the GNU General Public License
+ using SkiaSharp;
+ using System;
+ using System.Drawing;
++using System.Linq;
+ using System.Threading.Tasks;
+ using Bitmap = SkiaSharp.SKBitmap;
+ 
+@@ -47,12 +48,22 @@ protected override async Task<TaskMetadata> ExecuteAsync(TaskSettings taskSettin
              return await ExecuteRegionCaptureAvaloniaAsync(taskSettings);
          }
  
@@ -147,3 +179,25 @@ index 4a5dee7..3ba6616 100644
              Rectangle screenBounds = activeMonitorMode
                  ? CaptureHelpers.GetActiveScreenBounds()
                  : CaptureHelpers.GetScreenBounds();
+@@ -65,6 +76,21 @@ protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSetting
+                 ? await screenshot.CaptureActiveMonitorAsync()
+                 : await screenshot.CaptureFullscreenAsync();
+ 
++            DebugHelper.WriteLine($"Region capture request: activeMonitorMode {activeMonitorMode}, " +
++                $"screenBounds {screenBounds.X},{screenBounds.Y} {screenBounds.Width}x{screenBounds.Height}, " +
++                $"screenshot {frozenScreenshot?.Width}x{frozenScreenshot?.Height}.");
++
++            try
++            {
++                System.Drawing.Point cursorPos = CaptureHelpers.GetCursorPosition();
++                string screens = string.Join(" | ", DesktopScreen.AllScreens.Select(s =>
++                    $"{s.Bounds.X},{s.Bounds.Y} {s.Bounds.Width}x{s.Bounds.Height}{(s.Primary ? " primary" : "")}"));
++                DebugHelper.WriteLine($"Region capture context: cursor {cursorPos.X},{cursorPos.Y}, screens [{screens}].");
++            }
++            catch
++            {
++            }
++
+             if (frozenScreenshot == null)
+             {
+                 return null;
