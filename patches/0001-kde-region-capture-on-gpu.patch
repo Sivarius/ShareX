@@ -1,5 +1,5 @@
 diff --git a/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs b/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs
-index fd86302..52e69fc 100644
+index fd86302..b8fb917 100644
 --- a/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs
 +++ b/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs
 @@ -27,6 +27,7 @@ You should have received a copy of the GNU General Public License
@@ -10,16 +10,20 @@ index fd86302..52e69fc 100644
  
  namespace ShareX.Platform.Linux.Desktop;
  
-@@ -139,7 +140,15 @@ internal sealed class UnsupportedWindowBackend(string reason) : IDesktopWindowBa
+@@ -139,7 +140,19 @@ internal sealed class UnsupportedWindowBackend(string reason) : IDesktopWindowBa
  
      public PlatformWindow? GetActiveWindow() => null;
  
 -    public PlatformPoint? GetCursorPosition() => null;
 +    /// <summary>
-+    /// GNOME and KDE do not expose the pointer to Wayland clients, but XWayland still tracks it in root
-+    /// coordinates, which is enough for region capture to follow the monitor the pointer is on.
++    /// KDE and GNOME do not expose the pointer to Wayland clients, and XWayland freezes its copy while the pointer
++    /// is over Wayland windows. KWin's own view, read through a one-shot script, is the reliable one; the X11 query
++    /// stays for sessions without KWin scripting.
 +    /// </summary>
-+    public PlatformPoint? GetCursorPosition()
++    public PlatformPoint? GetCursorPosition() =>
++        KWinCursorPosition.TryQuery() ?? X11CursorPosition();
++
++    private static PlatformPoint? X11CursorPosition()
 +    {
 +        using X11Display? display = X11Display.TryOpen();
 +        return display?.GetPointerPosition();
@@ -27,6 +31,167 @@ index fd86302..52e69fc 100644
  
      public bool SetCursorPosition(PlatformPoint position) => false;
  
+diff --git a/ShareX.Platform.Linux/Desktop/KWinCursorPosition.cs b/ShareX.Platform.Linux/Desktop/KWinCursorPosition.cs
+new file mode 100644
+index 0000000..6850196
+--- /dev/null
++++ b/ShareX.Platform.Linux/Desktop/KWinCursorPosition.cs
+@@ -0,0 +1,155 @@
++#region License Information (GPL v3)
++
++/*
++    ShareX - A program that allows you to take screenshots and share any file type
++    Copyright (c) 2007-2026 ShareX Team
++
++    This program is free software; you can redistribute it and/or
++    modify it under the terms of the GNU General Public License
++    as published by the Free Software Foundation; either version 2
++    of the License, or (at your option) any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program; if not, write to the Free Software
++    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
++
++    Optionally you can also view the license at <http://www.gnu.org/licenses/>
++*/
++
++#endregion License Information
++
++#nullable enable
++using ShareX.Platform.Linux.DBus;
++using System;
++using System.Diagnostics;
++using System.Globalization;
++using System.IO;
++using Tmds.DBus.Protocol;
++
++namespace ShareX.Platform.Linux.Desktop;
++
++/// <summary>
++/// Where the pointer really is. Wayland clients cannot see it, and XWayland freezes its copy while the pointer is
++/// over Wayland windows, so on KDE the position is taken from KWin itself: a one-shot script prints
++/// workspace.cursorPos to the session journal, and the journal is read back. Falls back to nothing when KWin
++/// scripting or journalctl is unavailable; the X11 query in the caller covers sessions without KWin.
++/// </summary>
++internal static class KWinCursorPosition
++{
++    private const string BusName = "org.kde.KWin";
++    private const string Marker = "SHAREXCURSOR ";
++
++    public static PlatformPoint? TryQuery()
++    {
++        string pluginName = "sharex-cursor-" + Guid.NewGuid().ToString("N");
++        string path = Path.Combine(Path.GetTempPath(), pluginName + ".js");
++
++        try
++        {
++            File.WriteAllText(path,
++                "console.info(\"" + Marker + "\" + workspace.cursorPos.x + \",\" + workspace.cursorPos.y);\n");
++
++            DBusConnection bus = DBusSession.GetConnectionAsync().GetAwaiter().GetResult();
++
++            MessageBuffer load = DBusSession.CreateMethodCall(bus, BusName, "/Scripting", "org.kde.kwin.Scripting", "loadScript", "ss",
++                (ref MessageWriter writer) =>
++                {
++                    writer.WriteString(path);
++                    writer.WriteString(pluginName);
++                });
++            int id = bus.CallMethodAsync(load, static (Message message, object? state) => message.GetBodyReader().ReadInt32(), null)
++                .GetAwaiter().GetResult();
++
++            if (id < 0)
++            {
++                return null;
++            }
++
++            try
++            {
++                MessageBuffer run = DBusSession.CreateMethodCall(bus, BusName,
++                    "/Scripting/Script" + id.ToString(CultureInfo.InvariantCulture), "org.kde.kwin.Script", "run", null, null);
++                bus.CallMethodAsync(run).GetAwaiter().GetResult();
++            }
++            finally
++            {
++                MessageBuffer unload = DBusSession.CreateMethodCall(bus, BusName, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s",
++                    (ref MessageWriter writer) => writer.WriteString(pluginName));
++                bus.CallMethodAsync(unload).GetAwaiter().GetResult();
++            }
++
++            return ReadFromJournal();
++        }
++        catch
++        {
++            return null;
++        }
++        finally
++        {
++            try
++            {
++                File.Delete(path);
++            }
++            catch
++            {
++            }
++        }
++    }
++
++    private static PlatformPoint? ReadFromJournal()
++    {
++        // The script prints asynchronously; a few short retries keep the read honest without slowing the capture.
++        for (int attempt = 0; attempt < 6; attempt++)
++        {
++            try
++            {
++                using Process journal = new()
++                {
++                    StartInfo = new ProcessStartInfo
++                    {
++                        FileName = "journalctl",
++                        Arguments = "--user --since=-5s -o cat --no-pager",
++                        RedirectStandardOutput = true,
++                        UseShellExecute = false,
++                    }
++                };
++
++                journal.Start();
++                string output = journal.StandardOutput.ReadToEnd();
++                journal.WaitForExit(1000);
++
++                foreach (string line in output.Split('\n'))
++                {
++                    string trimmed = line.Trim();
++
++                    if (!trimmed.StartsWith(Marker, StringComparison.Ordinal))
++                    {
++                        continue;
++                    }
++
++                    string[] parts = trimmed.Substring(Marker.Length).Split(',');
++
++                    if (parts.Length == 2 &&
++                        int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int x) &&
++                        int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int y))
++                    {
++                        return new PlatformPoint(x, y);
++                    }
++                }
++            }
++            catch
++            {
++                return null;
++            }
++
++            System.Threading.Thread.Sleep(100);
++        }
++
++        return null;
++    }
++}
 diff --git a/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs b/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
 index fdd8500..7be0184 100644
 --- a/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
