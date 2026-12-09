@@ -1,3 +1,32 @@
+diff --git a/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs b/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs
+index fd86302..52e69fc 100644
+--- a/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs
++++ b/ShareX.Platform.Linux/Desktop/CompositorWindowBackends.cs
+@@ -27,6 +27,7 @@ You should have received a copy of the GNU General Public License
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.Text.Json;
++using ShareX.Platform.Linux.Native;
+ 
+ namespace ShareX.Platform.Linux.Desktop;
+ 
+@@ -139,7 +140,15 @@ internal sealed class UnsupportedWindowBackend(string reason) : IDesktopWindowBa
+ 
+     public PlatformWindow? GetActiveWindow() => null;
+ 
+-    public PlatformPoint? GetCursorPosition() => null;
++    /// <summary>
++    /// GNOME and KDE do not expose the pointer to Wayland clients, but XWayland still tracks it in root
++    /// coordinates, which is enough for region capture to follow the monitor the pointer is on.
++    /// </summary>
++    public PlatformPoint? GetCursorPosition()
++    {
++        using X11Display? display = X11Display.TryOpen();
++        return display?.GetPointerPosition();
++    }
+ 
+     public bool SetCursorPosition(PlatformPoint position) => false;
+ 
 diff --git a/ShareX.Platform.Linux/LinuxWindowService.cs b/ShareX.Platform.Linux/LinuxWindowService.cs
 index 201718d..8e3409f 100644
 --- a/ShareX.Platform.Linux/LinuxWindowService.cs
