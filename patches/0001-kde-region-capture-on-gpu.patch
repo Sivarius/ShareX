@@ -192,6 +192,112 @@ index 0000000..6850196
 +        return null;
 +    }
 +}
+diff --git a/ShareX.Platform.Linux/Desktop/KWinWindowPlacement.cs b/ShareX.Platform.Linux/Desktop/KWinWindowPlacement.cs
+index a5d028d..9fbc028 100644
+--- a/ShareX.Platform.Linux/Desktop/KWinWindowPlacement.cs
++++ b/ShareX.Platform.Linux/Desktop/KWinWindowPlacement.cs
+@@ -70,12 +70,26 @@ function place(w) {
+                 }
+                 if (!isFinite(x1) || desktop.w <= 0 || desktop.h <= 0) return;
+                 const sx = (x2 - x1) / desktop.w, sy = (y2 - y1) / desktop.h;
+-                w.frameGeometry = {
++                const want = {
+                     x: Math.round(x1 + (target.x - desktop.x) * sx),
+                     y: Math.round(y1 + (target.y - desktop.y) * sy),
+                     width: Math.round(target.w * sx),
+                     height: Math.round(target.h * sy)
+                 };
++                const close = g => g && Math.abs(g.x - want.x) < 2 && Math.abs(g.y - want.y) < 2 &&
++                    Math.abs(g.width - want.width) < 2 && Math.abs(g.height - want.height) < 2;
++                const apply = () => {
++                    // KWin re-places a window once it appears with its final size; keep putting the capture
++                    // window back while this script lives (the caller unloads it after a few seconds). The
++                    // guard stops the feedback loop once the window sits at the target.
++                    if (close(w.frameGeometry)) return;
++                    w.frameGeometry = want;
++                };
++                apply();
++                if (!w.__sharexPlaceBound) {
++                    w.__sharexPlaceBound = true;
++                    w.frameGeometryChanged.connect(apply);
++                }
+             }
+             for (const w of workspace.windowList()) place(w);
+             workspace.windowAdded.connect(place);
+@@ -101,6 +115,73 @@ public static void Place(int processId, string? caption, PlatformRectangle targe
+         });
+     }
+ 
++    /// <summary>
++    /// Places the window and returns once the placement script is loaded and started. KWin applies frameGeometry
++    /// only while a window is being mapped, so the script must be subscribed to windowAdded before the window is
++    /// shown; <see cref="Place"/> can lose that race. The script unloads itself in the background a few seconds later.
++    /// </summary>
++    public static void PlaceAndWait(int processId, string? caption, PlatformRectangle target, PlatformRectangle xDesktop)
++    {
++        string script = BuildScript(processId, caption, target, xDesktop);
++        string pluginName = "sharex-place-" + Guid.NewGuid().ToString("N");
++        string path = Path.Combine(Path.GetTempPath(), pluginName + ".js");
++
++        try
++        {
++            File.WriteAllText(path, script);
++            DBusConnection bus = DBusSession.GetConnectionAsync().GetAwaiter().GetResult();
++
++            MessageBuffer load = DBusSession.CreateMethodCall(bus, KWinBusName, "/Scripting", "org.kde.kwin.Scripting", "loadScript", "ss",
++                (ref MessageWriter writer) =>
++                {
++                    writer.WriteString(path);
++                    writer.WriteString(pluginName);
++                });
++            int id = bus.CallMethodAsync(load, static (Message message, object? state) => message.GetBodyReader().ReadInt32(), null)
++                .GetAwaiter().GetResult();
++
++            if (id < 0)
++            {
++                throw new InvalidOperationException("KWin did not load the placement script.");
++            }
++
++            // KWin only executes loaded scripts after the global Scripting.start; Script.run alone leaves them
++            // dormant (verified: the same script placed the window when started globally and did nothing via run).
++            MessageBuffer run = DBusSession.CreateMethodCall(bus, KWinBusName, "/Scripting", "org.kde.kwin.Scripting", "start", null, null);
++            bus.CallMethodAsync(run).GetAwaiter().GetResult();
++
++            // Keep the re-apply subscription alive for a few seconds, then unload in the background.
++            _ = Task.Run(async () =>
++            {
++                try
++                {
++                    await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
++                    MessageBuffer unload = DBusSession.CreateMethodCall(bus, KWinBusName, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s",
++                        (ref MessageWriter writer) => writer.WriteString(pluginName));
++                    await bus.CallMethodAsync(unload).ConfigureAwait(false);
++                }
++                catch (Exception e)
++                {
++                    Debug.WriteLine($"KWin placement unload failed: {e.Message}");
++                }
++            });
++        }
++        catch (Exception e)
++        {
++            Debug.WriteLine($"KWin window placement failed: {e.Message}");
++        }
++        finally
++        {
++            try
++            {
++                File.Delete(path);
++            }
++            catch
++            {
++            }
++        }
++    }
++
+     private static async Task RunScriptAsync(string script)
+     {
+         string pluginName = "sharex-place-" + Guid.NewGuid().ToString("N");
 diff --git a/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs b/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
 index fdd8500..7be0184 100644
 --- a/ShareX.Platform.Linux/Desktop/ScreenCaptureBackends.cs
@@ -217,9 +323,18 @@ index fdd8500..7be0184 100644
                      ? new ScreenCaptureResult(pixels, new PlatformRectangle(0, 0, pixels.Width, pixels.Height), "KWin")
                      : new ScreenCaptureResult(pixels.Crop(kwinCrop), kwinArea, "KWin");
 diff --git a/ShareX.Platform.Linux/LinuxWindowService.cs b/ShareX.Platform.Linux/LinuxWindowService.cs
-index 201718d..8e3409f 100644
+index 201718d..68194af 100644
 --- a/ShareX.Platform.Linux/LinuxWindowService.cs
 +++ b/ShareX.Platform.Linux/LinuxWindowService.cs
+@@ -221,7 +221,7 @@ public bool CoverScreen(long windowHandle, PlatformRectangle screenBounds)
+             }
+         }
+ 
+-        KWinWindowPlacement.Place(Environment.ProcessId, string.IsNullOrEmpty(kdeCaption) ? null : kdeCaption, screenBounds, xDesktop);
++        KWinWindowPlacement.PlaceAndWait(Environment.ProcessId, string.IsNullOrEmpty(kdeCaption) ? null : kdeCaption, screenBounds, xDesktop);
+         return true;
+     }
+ 
 @@ -302,8 +302,12 @@ private FeatureSupport GetOverlaySupport()
      public IScreenOverlay CreateOverlay(PlatformRectangle screenBounds) =>
          OverlaySupport.IsSupported ? new X11ScreenOverlay(screenBounds) : throw new PlatformNotSupportedException(OverlaySupport.Reason);
@@ -234,18 +349,104 @@ index 201718d..8e3409f 100644
  
      public long GetActiveWindowHandle() => GetActiveWindow()?.Handle ?? 0;
  
+diff --git a/ShareX.Platform/PlatformDetector.cs b/ShareX.Platform/PlatformDetector.cs
+index 8b50eaa..f513b32 100644
+--- a/ShareX.Platform/PlatformDetector.cs
++++ b/ShareX.Platform/PlatformDetector.cs
+@@ -97,6 +97,12 @@ internal static (DesktopEnvironment Desktop, string Name) DetectDesktopEnvironme
+         // XDG_CURRENT_DESKTOP is a colon separated list, for example "ubuntu:GNOME" or "KDE".
+         string? currentDesktop = getEnvironmentVariable("XDG_CURRENT_DESKTOP");
+ 
++        if (string.IsNullOrEmpty(currentDesktop))
++        {
++            // systemd user units and other non-session launch contexts only carry the session variables.
++            currentDesktop = getEnvironmentVariable("XDG_SESSION_DESKTOP");
++        }
++
+         if (string.IsNullOrEmpty(currentDesktop))
+         {
+             currentDesktop = getEnvironmentVariable("DESKTOP_SESSION");
+@@ -109,6 +115,13 @@ internal static (DesktopEnvironment Desktop, string Name) DetectDesktopEnvironme
+ 
+         foreach (string part in currentDesktop.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+         {
++            // DESKTOP_SESSION carries a .desktop path such as "/usr/share/wayland-sessions/plasma.desktop".
++            if (part.EndsWith("plasma.desktop", StringComparison.OrdinalIgnoreCase) ||
++                part.Equals("plasma", StringComparison.OrdinalIgnoreCase))
++            {
++                return (DesktopEnvironment.Kde, part);
++            }
++
+             DesktopEnvironment desktop = part.ToUpperInvariant() switch
+             {
+                 "GNOME" or "GNOME-CLASSIC" or "GNOME-FLASHBACK" or "UNITY" or "POP" => DesktopEnvironment.Gnome,
+diff --git a/ShareX.ScreenCaptureLib/Presentation/RegionCapture/RegionCaptureWindow.axaml.cs b/ShareX.ScreenCaptureLib/Presentation/RegionCapture/RegionCaptureWindow.axaml.cs
+index 6c21334..a216835 100644
+--- a/ShareX.ScreenCaptureLib/Presentation/RegionCapture/RegionCaptureWindow.axaml.cs
++++ b/ShareX.ScreenCaptureLib/Presentation/RegionCapture/RegionCaptureWindow.axaml.cs
+@@ -258,6 +258,14 @@ protected override void IsVisibleChanged(AvaloniaPropertyChangedEventArgs e)
+ 
+         ConfigureInitialPixelBounds();
+ 
++        // KWin honors frameGeometry from a placement script only while the window is being mapped, so on Linux
++        // the script has to be subscribed to windowAdded before Show; OnOpened is too late for it. Other
++        // desktops keep placing from OnOpened.
++        if (_overlayHost == null && !_usesNativeWaylandLayerShell && OperatingSystem.IsLinux())
++        {
++            CoverScreen();
++        }
++
+         try
+         {
+             PrepareWorkspace();
+@@ -694,7 +702,12 @@ private async void OnOpened(object? sender, EventArgs e)
+             ApplyPixelSize();
+             if (_overlayHost == null && !_usesNativeWaylandLayerShell)
+             {
+-                CoverScreen();
++                // Linux placed the window before Show (KWin applies frameGeometry only while mapping).
++                if (!OperatingSystem.IsLinux())
++                {
++                    CoverScreen();
++                }
++
+                 Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, _request.ScreenBounds.Y);
+             }
+ 
+@@ -2736,11 +2749,17 @@ private void ConfigureInitialPixelBounds()
+     /// </summary>
+     private void CoverScreen()
+     {
+-        if (_request != null && PlatformServices.IsInitialized && TryGetPlatformHandle()?.Handle is IntPtr handle && handle != IntPtr.Zero)
++        if (_request == null || !PlatformServices.IsInitialized)
+         {
+-            DrawingRectangle bounds = _request.ScreenBounds;
+-            PlatformServices.Current.Windows.CoverScreen(handle, new PlatformRectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height));
++            return;
+         }
++
++        // A Wayland window has no platform handle before it is shown, and KDE placement has to run before Show
++        // (KWin applies frameGeometry only while the window is being mapped). The placement script keys on the
++        // process id, so pass 0 and let the service skip the X11 caption lookup.
++        long handle = (long)(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
++        DrawingRectangle bounds = _request.ScreenBounds;
++        PlatformServices.Current.Windows.CoverScreen(handle, new PlatformRectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height));
+     }
+ 
+     private void ApplyPixelSize()
 diff --git a/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs b/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs
-index 0805bba..0e92275 100644
+index 0805bba..12ee403 100644
 --- a/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs
 +++ b/ShareX.ScreenCaptureLib/Presentation/RegionCapture/WaylandLayerOverlayHelper.cs
-@@ -45,6 +45,15 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
+@@ -45,6 +45,16 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
              return false;
          }
  
-+        // KDE: the layer-shell overlay hands frames over through a CPU copy (RenderTargetBitmap -> CopyPixels ->
-+        // MemoryCopy per output). Across a multi-monitor desktop that costs more than the compositor keeps up
-+        // with: region capture drops to 2-3 frames per second and clicks wait behind the copies. A normal Avalonia
-+        // window is placed over the whole desktop by KWinWindowPlacement and rendered on the GPU instead.
++        // KDE: the layer-shell overlay *host* (WaylandLayerOverlayWindow) hands frames over through a CPU copy
++        // (RenderTargetBitmap -> CopyPixels -> MemoryCopy per output), which drops multi-monitor region capture
++        // to 2-3 fps. KWin also configures a layer surface to the size of a single output, so spanning cannot
++        // work through it either. A normal window is placed over the whole desktop by KWinWindowPlacement and
++        // rendered on the GPU instead.
 +        if (IsKdeDesktop())
 +        {
 +            return false;
@@ -254,19 +455,50 @@ index 0805bba..0e92275 100644
          IReadOnlyList<Screen>? screens = window.Screens?.All;
          string? targetOutputName = null;
  
-@@ -98,6 +107,10 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
+@@ -76,12 +86,15 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
+                 Screen closest = FindClosestScreen(screens, screenBounds);
+                 targetOutputName = closest.DisplayName;
+             }
+-            else
++            else if (!IsKdeDesktop())
+             {
+                 // Multi-monitor spanning uses PlatformOverlayWindowHost + WaylandLayerOverlayWindow
+                 // so pointer drags and frames stay unified across output seams.
+                 return false;
+             }
++
++            // KDE: keep the surface unattached to an output with the desired size of the whole desktop and let
++            // KWin lay it over every output; the window is an ordinary Avalonia window, so the GPU renders it.
+         }
+ 
+         WaylandProperties.SetLayer(window, WaylandLayer.Overlay);
+@@ -98,6 +111,24 @@ public static bool TryConfigure(Window window, DrawingRectangle screenBounds, bo
          return true;
      }
  
-+    private static bool IsKdeDesktop() =>
-+        (Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? string.Empty)
-+            .Contains("KDE", StringComparison.OrdinalIgnoreCase);
++    private static bool IsKdeDesktop()
++    {
++        string? desktop = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP");
++
++        if (string.IsNullOrWhiteSpace(desktop))
++        {
++            desktop = Environment.GetEnvironmentVariable("XDG_SESSION_DESKTOP");
++        }
++
++        if (string.IsNullOrWhiteSpace(desktop))
++        {
++            desktop = Environment.GetEnvironmentVariable("DESKTOP_SESSION");
++        }
++
++        return (desktop ?? string.Empty).Contains("KDE", StringComparison.OrdinalIgnoreCase) ||
++            (desktop ?? string.Empty).Contains("plasma", StringComparison.OrdinalIgnoreCase);
++    }
 +
      private static bool Intersects(PixelRect a, DrawingRectangle b)
      {
          if (b.Width <= 0 || b.Height <= 0)
 diff --git a/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs b/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs
-index 68ff778..f06647a 100644
+index 68ff778..34cdae4 100644
 --- a/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs
 +++ b/ShareX.ScreenCaptureLib/RegionCaptureTasks.cs
 @@ -30,6 +30,7 @@ You should have received a copy of the GNU General Public License
@@ -277,27 +509,12 @@ index 68ff778..f06647a 100644
  using System.Collections.Generic;
  using System.Drawing;
  using System.Threading.Tasks;
-@@ -111,6 +112,11 @@ public static Bitmap ApplyRegionMask(Bitmap source, IReadOnlyList<SKPath> paths)
-         return result;
-     }
- 
-+    private static bool IsKdeDesktopSession() =>
-+        OperatingSystem.IsLinux() &&
-+        (Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? string.Empty)
-+            .Contains("KDE", StringComparison.OrdinalIgnoreCase);
-+
-     private static async Task<AvaloniaRegionCaptureResult?> CaptureAsync(RegionCaptureOptions? options)
-     {
-         options ??= new RegionCaptureOptions();
-@@ -120,11 +126,16 @@ public static Bitmap ApplyRegionMask(Bitmap source, IReadOnlyList<SKPath> paths)
+@@ -120,11 +121,13 @@ public static Bitmap ApplyRegionMask(Bitmap source, IReadOnlyList<SKPath> paths)
              CaptureCursor = false
          };
  
 -        Rectangle screenBounds = options.ActiveMonitorMode
-+        // KDE: without layer-shell the overlay is an ordinary window, and KWin does not reliably stretch it
-+        // across several outputs, so a spanning capture lands in the wrong place. Capture the active monitor
-+        // there instead: the window then covers exactly one output and stays fast.
-+        bool singleMonitor = options.ActiveMonitorMode || IsKdeDesktopSession();
++        bool singleMonitor = options.ActiveMonitorMode;
 +
 +        Rectangle screenBounds = singleMonitor
              ? CaptureHelpers.GetActiveScreenBounds()
@@ -309,7 +526,7 @@ index 68ff778..f06647a 100644
              : await screenshot.CaptureFullscreenAsync();
  
 diff --git a/ShareX/CaptureHelpers/CaptureRegion.cs b/ShareX/CaptureHelpers/CaptureRegion.cs
-index 4a5dee7..a1c83f4 100644
+index 4a5dee7..bed6a2c 100644
 --- a/ShareX/CaptureHelpers/CaptureRegion.cs
 +++ b/ShareX/CaptureHelpers/CaptureRegion.cs
 @@ -30,6 +30,7 @@ You should have received a copy of the GNU General Public License
@@ -320,31 +537,19 @@ index 4a5dee7..a1c83f4 100644
  using System.Threading.Tasks;
  using Bitmap = SkiaSharp.SKBitmap;
  
-@@ -47,12 +48,22 @@ protected override async Task<TaskMetadata> ExecuteAsync(TaskSettings taskSettin
-             return await ExecuteRegionCaptureAvaloniaAsync(taskSettings);
-         }
- 
-+        private static bool IsKdeWaylandSession() =>
-+            OperatingSystem.IsLinux() &&
-+            (Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? string.Empty)
-+                .Contains("KDE", StringComparison.OrdinalIgnoreCase);
-+
-         protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSettings taskSettings)
-         {
+@@ -52,7 +53,11 @@ protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSetting
              Screenshot screenshot = TaskHelpers.GetScreenshot(taskSettings);
              screenshot.CaptureCursor = false;
  
--            bool activeMonitorMode = taskSettings.CaptureSettings.RegionCaptureOptions.ActiveMonitorMode;
-+            // KDE on Wayland: the overlay is an ordinary window there (see the platform patch), and KWin does not
-+            // reliably stretch it across outputs, so a spanning capture lands in the wrong place. Capture the
-+            // active monitor instead: the window then covers exactly one output and stays fast.
-+            bool activeMonitorMode = taskSettings.CaptureSettings.RegionCaptureOptions.ActiveMonitorMode ||
-+                IsKdeWaylandSession();
++            // KDE on Wayland: multi-monitor spanning is handled by a single layer-shell window (see
++            // WaylandLayerOverlayHelper); the capture follows ActiveMonitorMode as configured, and the pointer
++            // position now comes from KWin itself.
+             bool activeMonitorMode = taskSettings.CaptureSettings.RegionCaptureOptions.ActiveMonitorMode;
 +
              Rectangle screenBounds = activeMonitorMode
                  ? CaptureHelpers.GetActiveScreenBounds()
                  : CaptureHelpers.GetScreenBounds();
-@@ -65,6 +76,21 @@ protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSetting
+@@ -65,6 +70,21 @@ protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSetting
                  ? await screenshot.CaptureActiveMonitorAsync()
                  : await screenshot.CaptureFullscreenAsync();
  
